@@ -1,6 +1,8 @@
+import asyncio
+import inspect
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, AsyncIterator, BinaryIO, Iterator, Optional
 
 from cryptography.hazmat.primitives.asymmetric.types import (
     PrivateKeyTypes,
@@ -55,16 +57,15 @@ class ZXTXFileHandle:
 
         self._closed = False
 
-        self._header: ZXTXHeader
-        self._body: ZXTXBody
+        self._header: Optional[ZXTXHeader] = None
+        self._body: Optional[ZXTXBody] = None
         self._raw_data: bytes
         self._data: bytes = b""
 
-        if (
-            self._path.exists()
-            and len(self._path.read_bytes()) != 0
-            and self._path.is_file()
-        ):
+        if self._path.exists() and not self._path.is_file():
+            raise IsADirectoryError(f"Expected a file path, got '{self._path}'")
+
+        if self._path.exists() and self._path.stat().st_size != 0:
             self._read()
 
     def _read(self) -> None:
@@ -105,6 +106,90 @@ class ZXTXFileHandle:
 
         self._read()
 
+    def write_stream(self, source: BinaryIO, *, chunk_size: int = 64 * 1024) -> None:
+        """Write a stream of bytes to a zxtx file."""
+        if self._closed:
+            raise RuntimeError("Cannot write to a closed file")
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than 0")
+
+        buffer = bytearray()
+        while True:
+            chunk = source.read(chunk_size)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+
+        self.write_bytes(bytes(buffer))
+
+    def iter_bytes(self, *, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
+        """Iterate decoded file bytes in chunks."""
+        if self._closed:
+            raise RuntimeError("Cannot read from a closed file")
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than 0")
+
+        data = self.read_bytes()
+        for offset in range(0, len(data), chunk_size):
+            yield data[offset : offset + chunk_size]
+
+    def read_stream(self, sink: BinaryIO, *, chunk_size: int = 64 * 1024) -> None:
+        """Write decoded file bytes to a sink stream in chunks."""
+        if self._closed:
+            raise RuntimeError("Cannot read from a closed file")
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than 0")
+
+        for chunk in self.iter_bytes(chunk_size=chunk_size):
+            sink.write(chunk)
+
+    async def awrite_stream(self, source: Any, *, chunk_size: int = 64 * 1024) -> None:
+        """Asynchronously consume bytes from a stream-like source and write a ZXTX file."""
+        if self._closed:
+            raise RuntimeError("Cannot write to a closed file")
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than 0")
+
+        buffer = bytearray()
+
+        if hasattr(source, "__aiter__"):
+            async for chunk in source:
+                if chunk:
+                    buffer.extend(chunk)
+        else:
+            while True:
+                chunk = source.read(chunk_size)
+                if inspect.isawaitable(chunk):
+                    chunk = await chunk
+                if not chunk:
+                    break
+                buffer.extend(chunk)
+
+        await asyncio.to_thread(self.write_bytes, bytes(buffer))
+
+    async def aiter_bytes(self, *, chunk_size: int = 64 * 1024) -> AsyncIterator[bytes]:
+        """Asynchronously iterate decoded file bytes in chunks."""
+        if self._closed:
+            raise RuntimeError("Cannot read from a closed file")
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than 0")
+
+        data = await asyncio.to_thread(self.read_bytes)
+        for offset in range(0, len(data), chunk_size):
+            yield data[offset : offset + chunk_size]
+
+    async def aread_stream(self, sink: Any, *, chunk_size: int = 64 * 1024) -> None:
+        """Asynchronously write decoded bytes to a sink stream in chunks."""
+        if self._closed:
+            raise RuntimeError("Cannot read from a closed file")
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than 0")
+
+        async for chunk in self.aiter_bytes(chunk_size=chunk_size):
+            written = sink.write(chunk)
+            if inspect.isawaitable(written):
+                await written
+
     def write(self, text: str) -> None:
         """Write text to a zxtx file."""
         self._data = text.encode(self._encoding)
@@ -135,14 +220,21 @@ class ZXTXFileHandle:
 
     def read_bytes(self) -> bytes:
         """Read bytes of a zxtx file."""
+        if self._closed:
+            raise RuntimeError("Cannot read from a closed file")
         if self._data == b"":
             self._read()
         return self._data
 
     def get_header(self) -> ZXTXHeader:
         """Get header of a zxtx file."""
-        if not self._header:
+        if self._header is None:
+            if not self._path.exists() or self._path.stat().st_size == 0:
+                raise ValueError("Cannot get header from an empty ZXTX file")
+
             self._read()
+
+        assert self._header is not None
         return self._header
 
     def close(self) -> None:

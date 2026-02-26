@@ -7,11 +7,16 @@ from typing import Optional
 
 from zxtx.constants import CIPHER_METHOD, COMPRESSION_METHOD
 from zxtx.dtypes import ZXTXBody, ZXTXData, ZXTXHeader
-from zxtx.highlevel import _open, open
+from zxtx.highlevel import open
+from zxtx.parser import parse_zxtx_header, read_zxtx_file
+from zxtx.signer import load_private_key, load_public_key
 from zxtx.utils import error, note
+from zxtx.writer import write_zxtx_file
 
 # Preserve original print for DummyConsole fallback
 _print = print
+
+STDIO_MARKER = "-"
 
 # Regex patterns to clean style tags
 STYLE_TAG_PATTERN = re.compile(
@@ -46,6 +51,13 @@ def get_bytes(path: Optional[str]) -> Optional[bytes]:
     return None
 
 
+def read_input_bytes(path: str) -> bytes:
+    if path == STDIO_MARKER:
+        return sys.stdin.buffer.read()
+
+    return Path(path).read_bytes()
+
+
 def clean_error(e: Exception) -> str:
     return str(e).removeprefix("[Errno 2]").removeprefix("[Errno 13]").lstrip(" ")
 
@@ -70,19 +82,38 @@ def write_cmd(args):
     password_bytes = args.password.encode() if args.password else None
 
     try:
-        with (
-            _open(args.input_path, "rb") as input_file,
-            open(
-                args.output_path,
-                cipher=CIPHER_METHOD(args.cipher),
-                compression=COMPRESSION_METHOD(args.compression),
-                password=password_bytes,
+        input_data = read_input_bytes(args.input_path)
+
+        if args.output_path == STDIO_MARKER:
+            private_key_bytes = get_bytes(args.private_key)
+            public_key_bytes = get_bytes(args.public_key)
+            zxtx_bytes = write_zxtx_file(
+                data=input_data,
+                cipher_method=CIPHER_METHOD(args.cipher),
+                compression_method=COMPRESSION_METHOD(args.compression),
                 certificate=get_bytes(args.certificate),
-                private_key=get_bytes(args.private_key),
-                public_key=get_bytes(args.public_key),
-            ) as output_file,
-        ):
-            output_file.write_bytes(input_file.read())
+                private_key=(
+                    load_private_key(private_key_bytes, password=password_bytes)
+                    if private_key_bytes
+                    else None
+                ),
+                public_key=(
+                    load_public_key(public_key_bytes) if public_key_bytes else None
+                ),
+            )
+            sys.stdout.buffer.write(zxtx_bytes)
+            return
+
+        with open(
+            args.output_path,
+            cipher=CIPHER_METHOD(args.cipher),
+            compression=COMPRESSION_METHOD(args.compression),
+            password=password_bytes,
+            certificate=get_bytes(args.certificate),
+            private_key=get_bytes(args.private_key),
+            public_key=get_bytes(args.public_key),
+        ) as output_file:
+            output_file.write_bytes(input_data)
 
     except Exception as e:
         error(f"{clean_error(e)}")
@@ -93,19 +124,46 @@ def read_cmd(args):
     password_bytes = args.password.encode() if args.password else None
 
     try:
-        with open(
-            args.input_path,
-            password=password_bytes,
-            public_key=get_bytes(args.public_key),
-            private_key=get_bytes(args.private_key),
-            certificate=get_bytes(args.certificate),
-            cipher=CIPHER_METHOD(args.cipher),
-            compression=COMPRESSION_METHOD(args.compression),
-        ) as file:
-            data = file.read_bytes()
+        private_key_bytes = get_bytes(args.private_key)
+        private_key = (
+            load_private_key(private_key_bytes, password=password_bytes)
+            if private_key_bytes
+            else None
+        )
 
-        if args.output_path:
+        if args.input_path == STDIO_MARKER:
+            raw_data = sys.stdin.buffer.read()
+            header, body = parse_zxtx_header(
+                raw_data,
+                private_key=private_key,
+                compression_method=(
+                    COMPRESSION_METHOD(args.compression)
+                    if args.compression != COMPRESSION_METHOD.NONE.value
+                    else None
+                ),
+                cipher_method=(
+                    CIPHER_METHOD(args.cipher)
+                    if args.cipher != CIPHER_METHOD.NONE.value
+                    else None
+                ),
+            )
+            data = read_zxtx_file(header, body, private_key)
+        else:
+            with open(
+                args.input_path,
+                password=password_bytes,
+                public_key=get_bytes(args.public_key),
+                private_key=private_key_bytes,
+                certificate=get_bytes(args.certificate),
+                cipher=CIPHER_METHOD(args.cipher),
+                compression=COMPRESSION_METHOD(args.compression),
+            ) as file:
+                data = file.read_bytes()
+
+        if args.output_path and args.output_path != STDIO_MARKER:
             Path(args.output_path).write_bytes(data)
+        elif args.output_path == STDIO_MARKER:
+            sys.stdout.buffer.write(data)
         else:
             try:
                 print(data.decode("utf-8"))
@@ -204,18 +262,30 @@ def main():
     )
 
     write_parser = subparsers.add_parser("write", help="Write a ZXTX file.")
-    write_parser.add_argument("input_path", type=Path, help="Input file path.")
-    write_parser.add_argument("output_path", type=Path, help="Output .zxtx file path.")
+    write_parser.add_argument(
+        "input_path",
+        type=str,
+        help="Input file path or '-' for stdin.",
+    )
+    write_parser.add_argument(
+        "output_path",
+        type=str,
+        help="Output .zxtx file path or '-' for stdout.",
+    )
     add_common_options(write_parser)
     write_parser.set_defaults(func=write_cmd)
 
     read_parser = subparsers.add_parser("read", help="Read a ZXTX file.")
-    read_parser.add_argument("input_path", type=Path, help="Input .zxtx file path.")
+    read_parser.add_argument(
+        "input_path",
+        type=str,
+        help="Input .zxtx file path or '-' for stdin.",
+    )
     read_parser.add_argument(
         "output_path",
-        type=Path,
+        type=str,
         nargs="?",
-        help="Where to save extracted output (optional).",
+        help="Where to save extracted output (optional, '-' for stdout).",
     )
     add_common_options(read_parser)
     read_parser.set_defaults(func=read_cmd)

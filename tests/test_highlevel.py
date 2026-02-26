@@ -1,4 +1,6 @@
+import asyncio
 import datetime
+import io
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,6 +16,37 @@ from zxtx.constants import CIPHER_METHOD, COMPRESSION_METHOD
 from zxtx.signer import load_private_key, load_public_key
 
 _py310 = sys.version_info.major == 3 and sys.version_info.minor == 10
+
+
+class AsyncBytesSource:
+    def __init__(self, payload: bytes, chunk_size: int):
+        self._payload = payload
+        self._chunk_size = chunk_size
+        self._offset = 0
+
+    async def read(self, n: int) -> bytes:
+        del n
+        if self._offset >= len(self._payload):
+            return b""
+
+        next_offset = min(self._offset + self._chunk_size, len(self._payload))
+        chunk = self._payload[self._offset : next_offset]
+        self._offset = next_offset
+        await asyncio.sleep(0)
+        return chunk
+
+
+class AsyncBytesSink:
+    def __init__(self):
+        self._chunks = []
+
+    async def write(self, chunk: bytes) -> int:
+        self._chunks.append(chunk)
+        await asyncio.sleep(0)
+        return len(chunk)
+
+    def getvalue(self) -> bytes:
+        return b"".join(self._chunks)
 
 
 @pytest.fixture
@@ -192,6 +225,9 @@ def test_error_on_closed_file(temp_dir, rsa_keys):
     with pytest.raises(RuntimeError):
         zfile.append("Should fail")
 
+    with pytest.raises(RuntimeError):
+        zfile.read_bytes()
+
 
 def test_get_header(temp_dir, rsa_keys):
     priv_path, pub_path, _ = rsa_keys
@@ -238,3 +274,141 @@ def test_load_keys_from_bytes(temp_dir, rsa_keys):
 
     zfile.write(text_data)
     assert zfile.read() == text_data
+
+
+def test_get_header_on_empty_file_raises_clear_error(temp_dir):
+    file_path = temp_dir / "empty.zxtx"
+    zfile = zxtx_open(file_path)
+
+    with pytest.raises(ValueError, match="Cannot get header from an empty ZXTX file"):
+        zfile.get_header()
+
+
+def test_stream_write_read_and_iter_bytes(temp_dir, rsa_keys):
+    priv_path, pub_path, cert_path = rsa_keys
+    priv_key = load_private_key(priv_path.read_bytes())
+    pub_key = load_public_key(pub_path.read_bytes())
+    cert_bytes = cert_path.read_bytes()
+
+    file_path = temp_dir / "stream.zxtx"
+    payload = (b"chunked-data-" * 4096) + b"end"
+
+    zfile = zxtx_open(
+        file_path,
+        private_key=priv_key,
+        public_key=pub_key,
+        certificate=cert_bytes,
+    )
+
+    zfile.write_stream(io.BytesIO(payload), chunk_size=1024)
+
+    sink = io.BytesIO()
+    zfile.read_stream(sink, chunk_size=513)
+    assert sink.getvalue() == payload
+
+    rebuilt = b"".join(zfile.iter_bytes(chunk_size=700))
+    assert rebuilt == payload
+
+
+def test_stream_methods_validate_chunk_size(temp_dir):
+    zfile = zxtx_open(temp_dir / "chunk-size.zxtx")
+
+    with pytest.raises(ValueError, match="chunk_size must be greater than 0"):
+        zfile.write_stream(io.BytesIO(b"abc"), chunk_size=0)
+
+    zfile.write_bytes(b"abc")
+
+    with pytest.raises(ValueError, match="chunk_size must be greater than 0"):
+        list(zfile.iter_bytes(chunk_size=0))
+
+    with pytest.raises(ValueError, match="chunk_size must be greater than 0"):
+        zfile.read_stream(io.BytesIO(), chunk_size=0)
+
+
+def test_stream_methods_on_closed_file_raise(temp_dir):
+    zfile = zxtx_open(temp_dir / "closed-stream.zxtx")
+    zfile.write_bytes(b"abc")
+    zfile.close()
+
+    with pytest.raises(RuntimeError, match="Cannot write to a closed file"):
+        zfile.write_stream(io.BytesIO(b"new"))
+
+    with pytest.raises(RuntimeError, match="Cannot read from a closed file"):
+        list(zfile.iter_bytes())
+
+    with pytest.raises(RuntimeError, match="Cannot read from a closed file"):
+        zfile.read_stream(io.BytesIO())
+
+
+def test_async_stream_write_read_and_iter_bytes(temp_dir, rsa_keys):
+    priv_path, pub_path, cert_path = rsa_keys
+    priv_key = load_private_key(priv_path.read_bytes())
+    pub_key = load_public_key(pub_path.read_bytes())
+    cert_bytes = cert_path.read_bytes()
+
+    file_path = temp_dir / "async-stream.zxtx"
+    payload = (b"async-chunk-" * 2048) + b"done"
+
+    zfile = zxtx_open(
+        file_path,
+        private_key=priv_key,
+        public_key=pub_key,
+        certificate=cert_bytes,
+    )
+
+    async def run_async_roundtrip() -> bytes:
+        await zfile.awrite_stream(
+            AsyncBytesSource(payload, chunk_size=777), chunk_size=1024
+        )
+
+        sink = AsyncBytesSink()
+        await zfile.aread_stream(sink, chunk_size=513)
+
+        rebuilt = bytearray()
+        async for chunk in zfile.aiter_bytes(chunk_size=401):
+            rebuilt.extend(chunk)
+
+        assert sink.getvalue() == payload
+        return bytes(rebuilt)
+
+    assert asyncio.run(run_async_roundtrip()) == payload
+
+
+def test_async_stream_methods_validate_chunk_size(temp_dir):
+    zfile = zxtx_open(temp_dir / "async-chunk-size.zxtx")
+
+    async def run_chunk_checks() -> None:
+        with pytest.raises(ValueError, match="chunk_size must be greater than 0"):
+            await zfile.awrite_stream(
+                AsyncBytesSource(b"abc", chunk_size=1), chunk_size=0
+            )
+
+        zfile.write_bytes(b"abc")
+
+        with pytest.raises(ValueError, match="chunk_size must be greater than 0"):
+            async for _ in zfile.aiter_bytes(chunk_size=0):
+                pass
+
+        with pytest.raises(ValueError, match="chunk_size must be greater than 0"):
+            await zfile.aread_stream(AsyncBytesSink(), chunk_size=0)
+
+    asyncio.run(run_chunk_checks())
+
+
+def test_async_stream_methods_on_closed_file_raise(temp_dir):
+    zfile = zxtx_open(temp_dir / "async-closed-stream.zxtx")
+    zfile.write_bytes(b"abc")
+    zfile.close()
+
+    async def run_closed_checks() -> None:
+        with pytest.raises(RuntimeError, match="Cannot write to a closed file"):
+            await zfile.awrite_stream(AsyncBytesSource(b"new", chunk_size=2))
+
+        with pytest.raises(RuntimeError, match="Cannot read from a closed file"):
+            async for _ in zfile.aiter_bytes():
+                pass
+
+        with pytest.raises(RuntimeError, match="Cannot read from a closed file"):
+            await zfile.aread_stream(AsyncBytesSink())
+
+    asyncio.run(run_closed_checks())
