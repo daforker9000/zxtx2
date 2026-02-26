@@ -7,5 +7,6 @@ ZXTX's Documentation
 
    specification
    usage
+   newcomer_guide
    api
    modules
